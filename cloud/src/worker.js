@@ -1831,7 +1831,7 @@ async function handleApi(request, env, url) {
     await requireUser(env, request);
     const p = url.searchParams;
     const wh = entriesWhere(p);
-    let sql = 'SELECT *, ' + IL_COLS + ' FROM entries WHERE 1=1' + wh.sql;
+    let sql = 'SELECT id FROM entries WHERE 1=1' + wh.sql;
     const args = wh.args;
     // Capture the WHERE-only query (before ORDER BY / LIMIT) so we can count the
     // exact number of rows matching the CURRENT filter — the denominator the UI
@@ -1876,35 +1876,48 @@ async function handleApi(request, env, url) {
        row and the whole string (twice that in memory) together, past the
        128 MB a Worker gets: the request died with exceededMemory and took every
        other request in that isolate with it (a blank CRM when /api/me was one).
-       Still ONE query (paging with OFFSET would re-sort the set per page and
-       multiply D1 reads), but each row is turned into JSON a slice at a time
-       and dropped as soon as it is sent. Same JSON shape as before. */
-    const { results } = await env.DB.prepare(sql + ' LIMIT ' + limit).bind(...args).all();
-    const SLICE = 1000;
+       Each row is turned into JSON a slice at a time and dropped as soon as it
+       is sent. Same JSON shape as before. (Paging with OFFSET re-sorted the
+       whole set per page — tried 2026-12-10, loads passed 30 s.) */
+    /* Rows are fetched a page at a time as the stream drains, not all at once:
+       at ~28k rows the single full .all() alone was enough, with two or three
+       teammates loading together, to push an isolate past 128 MB again
+       (exceededMemory, 2026-12-10). The filter + sort runs ONCE over ids only;
+       each page then reads its rows by primary key, so IL_COLS is computed for
+       that page's rows alone. Ids go in as integer literals, not bound params,
+       which keeps them clear of D1's ~100-param cap. */
+    const { results: idRows } = await env.DB.prepare(sql + ' LIMIT ' + limit).bind(...args).all();
+    const ids = idRows.map(r => r.id);
+    const PAGE = 2000;
     const enc = new TextEncoder();
-    let i = 0, opened = false;
+    let sent = 0, written = 0, opened = false;
     const stream = new ReadableStream({
-      pull(controller) {
+      async pull(controller) {
         if (!opened) {
           opened = true;
           const h = JSON.stringify(head);
           controller.enqueue(enc.encode(h.slice(0, -1) + ',"entries":['));
           return;
         }
+        const pageIds = ids.slice(sent, sent + PAGE);
+        const { results: rows } = pageIds.length
+          ? await env.DB.prepare('SELECT *, ' + IL_COLS + ' FROM entries WHERE id IN (' + pageIds.map(Number).join(',') + ')').all()
+          : { results: [] };
+        const byId = new Map(rows.map(r => [r.id, r]));
         let out = '';
-        const end = Math.min(i + SLICE, results.length);
-        for (; i < end; i++) {
-          const r = results[i];
-          results[i] = null;   // let it go as soon as it is serialised
-          out += (i ? ',' : '') + JSON.stringify({
+        for (const id of pageIds) {
+          const r = byId.get(id);
+          sent++;
+          if (!r) continue;   // deleted since the id list was read
+          out += (written++ ? ',' : '') + JSON.stringify({
             ...entryDict(r, crmUrl),
             partner: partners.has(r.handle_norm),
             // The other platforms this email is a lead on — the "Also on" column.
             also_on: (cross.get(r.email_norm) || []).filter(x => x !== (r.platform || IG)),
           });
         }
-        if (i >= results.length) {
-          controller.enqueue(enc.encode(out + '],"total":' + results.length + '}'));
+        if (sent >= ids.length) {
+          controller.enqueue(enc.encode(out + '],"total":' + written + '}'));
           controller.close();
           return;
         }
