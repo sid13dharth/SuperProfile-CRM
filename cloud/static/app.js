@@ -89,7 +89,7 @@ function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTi
 const state = { me: null, crmUrl: '', lookupConfigured: false, entries: [], videos: [], version: -1, categories: [], team: [], stats: null, tab: 'leads',
   // Virtualised grid bookkeeping (see renderEntries).
   grid: { colW: null, rowH: 26, sig: '', tbody: null, win: null, cols: null, head: '', note: '' },
-  page: 1, pageSize: 100, lastQs: null,
+  page: 1, pageSize: 100, lastQs: null, loadSeq: 0, loadedPage: 0,
   // Grid sort. key '' = the server's default order (data-rich first, newest first).
   sort: { key: '', dir: 'desc' },
   linkDomains: [],
@@ -662,17 +662,24 @@ async function loadEntries() {
   if (state.tab === 'videos') return loadVideos();
   if (state.tab === 'partners') return loadPartners();
   let data;
-  // limit=100000 pulls the FULL filtered set into the grid (the server caps at
-  // 100k; the table has ~22k rows). The user opted to load everything on-screen.
-  const qs = filterParams(); qs.set('limit', '100000');
-  // A changed filter / tab / search is a new result set, so jump back to page 1.
-  // The 12s background refresh sends the SAME query, so it keeps your page.
+  // Only the page on screen is fetched (server-side paging). Sending the whole
+  // filtered set — ~28k rows, ~40 MB — made every tab switch take minutes on a
+  // slow route and ran the worker out of memory (2026-12-10).
+  const qs = filterParams();
+  if (state.sort.key) { qs.set('sort', state.sort.key); qs.set('dir', state.sort.dir); }
+  // A changed filter / tab / search / sort is a new result set, so jump back to
+  // page 1. The 12s background refresh sends the SAME query, so it keeps your page.
   const qsKey = qs.toString();
   if (state.lastQs !== null && qsKey !== state.lastQs) state.page = 1;
+  const pageFlip = qsKey === state.lastQs && state.page !== state.loadedPage;
   state.lastQs = qsKey;
+  qs.set('limit', String(state.pageSize));
+  qs.set('offset', String((state.page - 1) * state.pageSize));
+  const seq = ++state.loadSeq;
   try { data = await api('/api/entries?' + qs.toString()); }
   catch (e) { $('list').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
-  state.entries = data.entries; state.version = data.version;
+  if (seq !== state.loadSeq) return;   // a newer page / filter request has superseded this one
+  state.entries = data.entries; state.version = data.version; state.loadedPage = state.page;
   if (data.platform_counts) { state.platformCounts = data.platform_counts; renderPlatBar(); }
   state.owners = data.owners || [];
   if (data.campaigns) { state.campaignList = data.campaigns; refreshCampaignFilter(); }
@@ -682,7 +689,8 @@ async function loadEntries() {
   // Exact count matching the current filter (falls back to grand total if the
   // server is on an older build that doesn't send it).
   state.filteredTotal = data.filtered_total != null ? data.filtered_total : data.grand_total;
-  applySort();
+  // Rows were deleted or re-filtered under us and this page is now past the end.
+  if (!state.entries.length && state.page > 1 && state.page > pageCount()) { state.page = pageCount(); return loadEntries(); }
   renderEntries();
   fillCategorySelects();
   state.countries = data.countries || [];
@@ -694,8 +702,8 @@ async function loadEntries() {
   refreshOwnerFilter();
   refreshManagerFilter();
   refreshClassifyFilters();
-  refreshLinkFilter();
-  loadStats();
+  // These two are their own requests and don't depend on which page you're on.
+  if (!pageFlip) { refreshLinkFilter(); loadStats(); }
 }
 
 // The Position filter lists the current tab's stage sub-tree (all stages on the
@@ -1096,15 +1104,16 @@ function ownerOptions() {
 /* ── paged grid ─────────────────────────────────────
    The grid can match ~22k leads x 20 columns; rendering them all was ~568k
    DOM nodes and 5-11s of blocking layout, which is what made scrolling
-   stutter. We now render one page at a time (100 rows by default).
-   Column widths are still measured once from a sample spread across the WHOLE
-   filtered set and pinned via <colgroup> + table-layout:fixed — otherwise
-   every page would size its columns to its own content and they would jump
-   around as you paged.                                                     */
+   stutter. We now render one page at a time (100 rows by default), and since
+   2026-12 the server sends only that page: state.entries IS the page, and
+   state.filteredTotal is the size of the whole filtered set.
+   Column widths are measured from the first page of a result set and pinned
+   via <colgroup> + table-layout:fixed — otherwise every page would size its
+   columns to its own content and they would jump around as you paged.      */
 const PAGE_SIZES = [100, 250, 500, 1000];
 
 function pageCount() {
-  return Math.max(1, Math.ceil(state.entries.length / state.pageSize));
+  return Math.max(1, Math.ceil((state.filteredTotal || 0) / state.pageSize));
 }
 
 // Page numbers to show: always first and last, a run around the current page,
@@ -1122,13 +1131,11 @@ function pageNumbers(cur, total) {
   return out;
 }
 
-// Sample rows from across the whole set, lay them out with the normal
-// auto-sizing table, and read back the column widths + row height.
+// Lay the rows on hand out with the normal auto-sizing table, and read back
+// the column widths + row height.
 function measureGrid(list, cols, head) {
-  const n = state.entries.length;
-  const step = Math.max(1, Math.floor(n / 300));
   let sample = '';
-  for (let i = 0; i < n; i += step) sample += rowHtml(state.entries[i], cols, i);
+  for (let i = 0; i < state.entries.length; i++) sample += rowHtml(state.entries[i], cols, i);
   // Measure against content width ONLY. The live rule is width:max-content +
   // min-width:100%, and that stretch dumps all the surplus into one column —
   // pinning those widths would give a 1600px Date column.
@@ -1163,8 +1170,7 @@ function buildGridShell(list, g) {
 // Render the current page into the existing tbody.
 function paintPage() {
   const g = state.grid; if (!g.tbody) return;
-  const from = (state.page - 1) * state.pageSize;
-  const rows = state.entries.slice(from, from + state.pageSize);
+  const rows = state.entries;
   let body = '';
   for (let i = 0; i < rows.length; i++) body += rowHtml(rows[i], g.cols, i);
   if (body === g.win) return;                              // nothing changed — leave the DOM alone
@@ -1176,11 +1182,11 @@ function paintPage() {
 
 function renderPager() {
   const bar = $('pager');
-  const n = state.entries.length;
-  if (!n) { bar.style.display = 'none'; return; }
+  const n = state.filteredTotal || 0;
+  if (!n || !state.entries.length) { bar.style.display = 'none'; return; }
   const total = pageCount(), cur = state.page;
   const from = (cur - 1) * state.pageSize;
-  const to = Math.min(n, from + state.pageSize);
+  const to = Math.min(n, from + state.entries.length);
   const btn = (act, label, dis, extra) =>
     `<button class="pg-btn${extra || ''}" data-pg="${act}"${dis ? ' disabled' : ''}>${label}</button>`;
   let nums = '';
@@ -1206,9 +1212,9 @@ function goToPage(n) {
   const next = Math.min(total, Math.max(1, n | 0));
   if (next === state.page) return;
   state.page = next;
-  paintPage();
-  renderPager();
+  renderPager();             // show the new page number straight away
   $('list').scrollTop = 0;   // a new page always starts at the top
+  loadEntries();
 }
 
 function wirePager() {
@@ -1232,7 +1238,8 @@ function wirePager() {
     state.pageSize = size;
     state.page = Math.floor(anchor / size) + 1;
     state.grid.win = null;
-    paintPage(); renderPager(); $('list').scrollTop = 0;
+    $('list').scrollTop = 0;
+    loadEntries();
   });
   const jump = ev => {
     if (ev.target.id !== 'pg-jump') return;
@@ -1254,36 +1261,20 @@ function wirePager() {
   });
 }
 
-/* Sorts the WHOLE filtered set, not just the visible page, so page 1 really is
-   the top of the list. Leads with no value sink to the bottom in both
-   directions — an un-enriched lead is not "0 followers". */
-function applySort() {
-  const key = state.sort.key;
-  if (!key) return;
-  const mul = state.sort.dir === 'asc' ? 1 : -1;
-  const blank = x => x === null || x === undefined || x === '';
-  state.entries.sort((a, b) => {
-    const av = a[key], bv = b[key];
-    if (blank(av) && blank(bv)) return 0;
-    if (blank(av)) return 1;
-    if (blank(bv)) return -1;
-    if (av === bv) return 0;
-    return av > bv ? mul : -mul;
-  });
-}
-
+/* Sorting happens on the server over the WHOLE filtered set (loadEntries sends
+   sort + dir), so page 1 really is the top of the list. Leads with no value
+   sink to the bottom in both directions — an un-enriched lead is not
+   "0 followers". */
 function toggleSort(key) {
   if (state.sort.key === key) {
     // desc -> asc -> off, so a third click restores the default order.
     if (state.sort.dir === 'desc') state.sort.dir = 'asc';
     else { state.sort.key = ''; state.sort.dir = 'desc'; }
   } else { state.sort.key = key; state.sort.dir = 'desc'; }
-  if (!state.sort.key) return loadEntries();      // refetch to restore server order
-  applySort();
-  state.page = 1;                                  // a new order means a new page 1
   state.grid.win = null;
-  paintPage(); renderPager(); markSortHeaders();
+  markSortHeaders();
   $('list').scrollTop = 0;
+  loadEntries();                                   // a new order means a new page 1 (via lastQs)
 }
 
 // Toggle the header classes in place — rebuilding the shell would re-measure
@@ -1301,25 +1292,22 @@ function renderEntries() {
   const list = $('list');
   const g = state.grid;
   const shown = state.entries.length;
-  // Denominator = exact count matching the CURRENT filter (not the whole table).
-  const total = state.filteredTotal != null ? state.filteredTotal : (state.grandTotal != null ? state.grandTotal : shown);
-  $('entry-count').textContent = total ? (shown < total ? `(${shown} of ${total})` : `(${total})`) : '';
+  // The count = exact number matching the CURRENT filter (not just this page).
+  const total = state.filteredTotal != null ? state.filteredTotal : shown;
+  $('entry-count').textContent = total ? `(${total})` : '';
   if (!shown) {
     g.tbody = null; g.sig = ''; g.win = null; state.page = 1;
     $('pager').style.display = 'none';
     list.innerHTML = '<div class="empty">No leads match. Try clearing filters or a different search.</div>';
     return;
   }
-  // A note only shows if we somehow hit the 100k server ceiling.
-  const capped = shown < total;
-  g.note = capped ? `<div class="cap-note">Showing <b>${shown}</b> of <b>${total}</b> matching leads — narrow the filter to load the rest.</div>` : '';
+  g.note = '';
   g.cols = activeCols();
   g.head = '<thead><tr>' + g.cols.map(c => `<th class="${c.cls || ''}${c.sortable ? " sortable" : ""}"${c.sortable ? ` data-sort="${c.f}"` : ""}>${esc(c.h)}</th>`).join('') + '<th class="act"></th></tr></thead>';
-  // A shrinking result set can leave us past the end.
-  if (state.page > pageCount()) state.page = pageCount();
-  // Re-measure only when the shape of the grid changes (tab, columns, or how
-  // many rows matched) — not on every data refresh, and never on a page flip.
-  const sig = state.tab + '|' + state.platform + '|' + g.cols.length + '|' + shown + '|' + (capped ? 'c' : '');
+  // Re-measure only when the result set or the grid's shape changes (filter,
+  // search, sort, tab, columns, page size) — not on a data refresh, and never
+  // on a page flip.
+  const sig = state.lastQs + '|' + state.pageSize + '|' + g.cols.length;
   if (sig !== g.sig || !g.colW || !g.tbody || !list.querySelector('table.grid')) {
     const m = measureGrid(list, g.cols, g.head);
     g.colW = m.w; g.rowH = m.rowH; g.sig = sig;
@@ -1489,9 +1477,9 @@ function editPositionCell(td, e, cur) {
 
 function replaceRow(id, entry) {
   const tr = $('list').querySelector(`tr[data-id="${id}"]`);
-  // Striping is page-relative, so translate the absolute index.
-  const abs = state.entries.findIndex(x => x.id === id);
-  if (tr) tr.outerHTML = rowHtml(entry, activeCols(), abs - (state.page - 1) * state.pageSize);
+  // Striping is page-relative, and state.entries is exactly this page.
+  const i = state.entries.findIndex(x => x.id === id);
+  if (tr) tr.outerHTML = rowHtml(entry, activeCols(), i);
   // The DOM no longer matches the cached window — force the next paint through.
   state.grid.win = null;
 }
@@ -2578,18 +2566,25 @@ function renderBulkReport(res) {
 }
 
 /* ── CSV export ─────────────────────────────────────────────
-   Every lead the current filters select, not just the page on screen — the
-   grid already holds the full filtered set (loadEntries asks for limit
-   100000), so this is a formatting job, not another round trip.
+   Every lead the current filters select, not just the page on screen — one
+   extra request for the whole filtered set (limit 100000), in grid order.
    Columns follow the tab, so the file matches what you were looking at. */
 function csvCell(v) {
   const s = v === null || v === undefined ? '' : String(v);
   // Quote when the value could otherwise break the row, and double any quote.
   return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
-function exportCsv() {
-  const rows = state.entries || [];
-  if (!rows.length) { toast('Nothing to export — no leads match these filters.'); return; }
+async function exportCsv() {
+  if (!state.filteredTotal) { toast('Nothing to export — no leads match these filters.'); return; }
+  // The grid only holds the page on screen, so the export asks the server for
+  // the whole filtered set in the current order.
+  const qs = filterParams();
+  if (state.sort.key) { qs.set('sort', state.sort.key); qs.set('dir', state.sort.dir); }
+  qs.set('limit', '100000');
+  toast(`Preparing ${state.filteredTotal.toLocaleString()} leads…`);
+  let rows;
+  try { rows = (await api('/api/entries?' + qs.toString())).entries || []; }
+  catch (e) { toast('Export failed: ' + e.message); return; }
   const cols = activeCols();
   const head = cols.map(c => csvCell(c.h)).join(',');
   const body = rows.map(e => cols.map(c => {

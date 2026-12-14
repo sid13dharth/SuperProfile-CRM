@@ -973,6 +973,9 @@ const CONV_ANY = "(EXISTS (SELECT 1 FROM conversations v WHERE v.entry_id = entr
 const REPLIED_ANY = `(crm_replied = 1 OR ${IL_REPLIED} OR ${CONV_ANY})`;
 // The same facts per row, for the Outreach tag the grid shows on every lead.
 const IL_COLS = `${IL_IN} AS il_in, ${REPLIED_ANY} AS replied_any`;
+// Columns the grid lets you sort by (its `sortable: true` columns). Also the
+// guard that keeps the ?sort= value out of the SQL unless it is one of these.
+const ENTRY_SORTS = new Set(['country', 'ig_followers', 'ig_avg_views_10', 'ig_checked_at', 'p_audience']);
 function outreachSql(kind) {
   if (kind === 'replied') return ` AND ${REPLIED_ANY}`;
   if (kind === 'no_reply') return ` AND email_norm != '' AND NOT ${REPLIED_ANY} AND (crm_contacted = 1 OR ${IL_IN})`;
@@ -1837,12 +1840,19 @@ async function handleApi(request, env, url) {
     // exact number of rows matching the CURRENT filter — the denominator the UI
     // shows must reflect the filter, not the whole table.
     const countSql = 'SELECT COUNT(*) n FROM entries WHERE 1=1' + wh.sql;
-    // Surface data-rich leads (with a real first name) first, so the blank
-    // handle+email-only imports don't dominate the top of the list.
-    sql += " ORDER BY (first_name != '') DESC, created_at DESC, id DESC";
-    // The client loads the full filtered set into the grid, so allow a large
-    // page. Still bounded so a pathological caller can't ask for unbounded rows.
+    // A clicked column header sorts on the server, over the whole filtered set.
+    // Blanks sink to the bottom in both directions — an un-enriched lead is not
+    // "0 followers". Only the grid's sortable columns are accepted.
+    const sortKey = ENTRY_SORTS.has(p.get('sort')) ? p.get('sort') : '';
+    const sortDir = p.get('dir') === 'asc' ? 'ASC' : 'DESC';
+    sql += ' ORDER BY ' + (sortKey ? `(${sortKey} IS NULL OR ${sortKey} = '') ASC, ${sortKey} ${sortDir}, ` : '')
+      // Then data-rich leads (with a real first name) first, so the blank
+      // handle+email-only imports don't dominate the top of the list.
+      + "(first_name != '') DESC, created_at DESC, id DESC";
+    // The grid asks for one page (limit + offset); CSV export still asks for
+    // the whole filtered set. Bounded so a caller can't ask for unbounded rows.
     const limit = Math.min(parseInt(p.get('limit') || '1000', 10) || 1000, 100000);
+    const offset = Math.max(0, parseInt(p.get('offset') || '0', 10) || 0);
     /* The dropdown vocabularies and counts each scan the whole table, and the
        grid reloads often, so they are shared for a minute per isolate. A new
        owner or country shows up in its filter within that minute. */
@@ -1886,7 +1896,7 @@ async function handleApi(request, env, url) {
        each page then reads its rows by primary key, so IL_COLS is computed for
        that page's rows alone. Ids go in as integer literals, not bound params,
        which keeps them clear of D1's ~100-param cap. */
-    const { results: idRows } = await env.DB.prepare(sql + ' LIMIT ' + limit).bind(...args).all();
+    const { results: idRows } = await env.DB.prepare(sql + ' LIMIT ' + limit + ' OFFSET ' + offset).bind(...args).all();
     const ids = idRows.map(r => r.id);
     const PAGE = 2000;
     const enc = new TextEncoder();
