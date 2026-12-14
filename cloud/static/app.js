@@ -61,8 +61,9 @@ async function api(path, opts = {}) {
         method,
         headers: opts.body ? { 'Content-Type': 'application/json' } : {},
         body: opts.body ? JSON.stringify(opts.body) : undefined,
+        signal: opts.signal,
       });
-    } catch (e) { lastErr = e; continue; }          // network hiccup → retry
+    } catch (e) { if (e.name === 'AbortError') throw e; lastErr = e; continue; }          // network hiccup → retry
     if (retriable && TRANSIENT.includes(r.status)) { lastErr = new Error('HTTP ' + r.status); continue; }
     const data = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(data.detail || ('HTTP ' + r.status));
@@ -658,9 +659,13 @@ function filterParams() {
   return p;
 }
 
-async function loadEntries() {
-  if (state.tab === 'videos') return loadVideos();
-  if (state.tab === 'partners') return loadPartners();
+async function loadEntries(opts) {
+  if (state.tab === 'videos' || state.tab === 'partners') {
+    state.loadSeq++; setGridBusy('');   // drop any lead page still in flight
+    if (state.loadAbort) { state.loadAbort.abort(); state.loadAbort = null; }
+    return state.tab === 'videos' ? loadVideos() : loadPartners();
+  }
+  const quiet = !!(opts && opts.quiet);   // background refresh: no dimming
   let data;
   // Only the page on screen is fetched (server-side paging). Sending the whole
   // filtered set — ~28k rows, ~40 MB — made every tab switch take minutes on a
@@ -671,24 +676,39 @@ async function loadEntries() {
   // page 1. The 12s background refresh sends the SAME query, so it keeps your page.
   const qsKey = qs.toString();
   if (state.lastQs !== null && qsKey !== state.lastQs) state.page = 1;
-  const pageFlip = qsKey === state.lastQs && state.page !== state.loadedPage;
+  // loadedPage 0 = nothing on screen yet: that's a first load, not a flip.
+  const pageFlip = state.loadedPage > 0 && qsKey === state.lastQs && state.page !== state.loadedPage;
   state.lastQs = qsKey;
   qs.set('limit', String(state.pageSize));
   qs.set('offset', String((state.page - 1) * state.pageSize));
+  // A page flip reuses the dropdown vocabularies already loaded (owners,
+  // campaigns, countries…) — about half of each response — so ask without them.
+  if (pageFlip) qs.set('lite', '1');
   const seq = ++state.loadSeq;
-  try { data = await api('/api/entries?' + qs.toString()); }
-  catch (e) { $('list').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  // Cancel the request this one supersedes: on a slow route it would otherwise
+  // keep downloading and compete with the one that matters.
+  if (state.loadAbort) state.loadAbort.abort();
+  const ctl = state.loadAbort = new AbortController();
+  // On a slow route a page can take 10 s+; without this a click looks ignored.
+  if (!quiet) setGridBusy(pageFlip ? `Loading page ${state.page.toLocaleString()}…` : 'Loading leads…');
+  try { data = await api('/api/entries?' + qs.toString(), { signal: ctl.signal }); }
+  catch (e) { if (e.name === 'AbortError') return; if (seq === state.loadSeq) { setGridBusy(''); $('list').innerHTML = `<div class="empty">${esc(e.message)}</div>`; } return; }
   if (seq !== state.loadSeq) return;   // a newer page / filter request has superseded this one
+  state.loadAbort = null;
+  setGridBusy('');
   state.entries = data.entries; state.version = data.version; state.loadedPage = state.page;
+  state.grandTotal = data.grand_total;
+  // Exact count matching the current filter.
+  state.filteredTotal = data.filtered_total != null ? data.filtered_total : data.grand_total;
+  if (data.lite) {
+    if (!state.entries.length && state.page > 1 && state.page > pageCount()) { state.page = pageCount(); return loadEntries(); }
+    return renderEntries();
+  }
   if (data.platform_counts) { state.platformCounts = data.platform_counts; renderPlatBar(); }
   state.owners = data.owners || [];
   if (data.campaigns) { state.campaignList = data.campaigns; refreshCampaignFilter(); }
   state.statuses = data.statuses || [];
   state.labels = data.labels || [];
-  state.grandTotal = data.grand_total;
-  // Exact count matching the current filter (falls back to grand total if the
-  // server is on an older build that doesn't send it).
-  state.filteredTotal = data.filtered_total != null ? data.filtered_total : data.grand_total;
   // Rows were deleted or re-filtered under us and this page is now past the end.
   if (!state.entries.length && state.page > 1 && state.page > pageCount()) { state.page = pageCount(); return loadEntries(); }
   renderEntries();
@@ -704,6 +724,15 @@ async function loadEntries() {
   refreshClassifyFilters();
   // These two are their own requests and don't depend on which page you're on.
   if (!pageFlip) { refreshLinkFilter(); loadStats(); }
+}
+
+// Dims the grid and shows a pill while a request is in flight; '' clears it.
+function setGridBusy(label) {
+  let pill = $('grid-busy');
+  if (!pill) { pill = document.createElement('div'); pill.id = 'grid-busy'; pill.setAttribute('role', 'status'); document.body.appendChild(pill); }
+  pill.textContent = label;
+  pill.style.display = label ? '' : 'none';
+  $('list').classList.toggle('busy', !!label);
 }
 
 // The Position filter lists the current tab's stage sub-tree (all stages on the
@@ -2304,9 +2333,12 @@ let lastAutoReload = 0;
 async function pollOnce() {
   if (document.hidden || state.tab === 'videos' || state.tab === 'partners') return;
   if (Date.now() - lastAutoReload < 60000) return;
+  // A load is already on its way (or the first one hasn't landed): don't start
+  // a second copy that would replace it and restart the wait.
+  if (state.loadAbort || !state.loadedPage) return;
   try {
     const v = await api('/api/version');
-    if (v.version !== state.version) { lastAutoReload = Date.now(); await loadEntries(); }
+    if (v.version !== state.version) { lastAutoReload = Date.now(); await loadEntries({ quiet: true }); }
   } catch { /* offline blip — try again next tick */ }
 }
 function startPolling() {

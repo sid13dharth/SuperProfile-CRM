@@ -38,6 +38,24 @@ function isoPlus(days) {
   return new Date(Date.now() + days * 86400_000).toISOString().replace(/\.\d{3}Z$/, '.000Z');
 }
 
+/* Pick the reply's compression ourselves. Left to the edge, browsers that offer
+   zstd get on-the-fly zstd, and from India (routed via Paris) zstd replies
+   crawled: the same 54 KB took 3–53 s as zstd vs 1.4–3.3 s as brotli
+   (2026-12-14) — a 100-row page sat 150 s in its body. Setting
+   Content-Encoding makes the Workers runtime compress with that encoding, and
+   the edge leaves an encoded reply alone. */
+function chooseEncoding(request, res) {
+  if (!res.body || res.headers.has('Content-Encoding') || res.status === 101 || res.status === 204 || res.status === 304) return res;
+  const accept = request.headers.get('Accept-Encoding') || '';
+  const enc = /\bbr\b/.test(accept) ? 'br' : /\bgzip\b/.test(accept) ? 'gzip' : '';
+  if (!enc) return res;
+  const headers = new Headers(res.headers);
+  headers.set('Content-Encoding', enc);
+  headers.delete('Content-Length');
+  headers.append('Vary', 'Accept-Encoding');
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
 function json(data, status = 200, headers = {}) {
   return new Response(JSON.stringify(data), {
     status,
@@ -1868,14 +1886,19 @@ async function handleApi(request, env, url) {
     ]);
     const { cross, partners } = shared;
     const crmUrl = env.CRM_URL || '';
+    // lite=1 (a page flip): the grid already holds the dropdown vocabularies,
+    // which are about half of each response — send only rows and counts.
+    const lite = p.get('lite') === '1';
     const head = {
-      platform_counts: shared.platform_counts,
-      owners: shared.owners,
-      campaigns: shared.campaigns,
-      countries: shared.countries,
-      // {key,label} pairs — the grid shows label, filters/saves by key.
-      statuses: statusRes.results.map(o => ({ key: o.key, label: o.label })),
-      labels: labelRes.results.map(o => o.name),
+      ...(lite ? { lite: true } : {
+        platform_counts: shared.platform_counts,
+        owners: shared.owners,
+        campaigns: shared.campaigns,
+        countries: shared.countries,
+        // {key,label} pairs — the grid shows label, filters/saves by key.
+        statuses: statusRes.results.map(o => ({ key: o.key, label: o.label })),
+        labels: labelRes.results.map(o => o.name),
+      }),
       version: parseInt(await metaGet(env, 'version', '0'), 10),
       grand_total: shared.grand_total,
       // Exact count matching the current filter (drives the "X of N" header).
@@ -1899,6 +1922,28 @@ async function handleApi(request, env, url) {
     const { results: idRows } = await env.DB.prepare(sql + ' LIMIT ' + limit + ' OFFSET ' + offset).bind(...args).all();
     const ids = idRows.map(r => r.id);
     const PAGE = 2000;
+    const rowJson = r => JSON.stringify({
+      ...entryDict(r, crmUrl),
+      partner: partners.has(r.handle_norm),
+      // The other platforms this email is a lead on — the "Also on" column.
+      also_on: (cross.get(r.email_norm) || []).filter(x => x !== (r.platform || IG)),
+    });
+    /* A grid page (≤2,000 rows) goes out as one ordinary response with a
+       Content-Length. Streamed (length-less) replies crawled over the slow
+       route from India — 60–130 s for a 20 KB page whose worker had finished
+       in under 3 s, while fixed-length replies took 1–10 s (2026-12-14).
+       Only the full CSV export, too big to buffer, still streams. */
+    if (ids.length <= PAGE) {
+      const { results: rows } = ids.length
+        ? await env.DB.prepare('SELECT *, ' + IL_COLS + ' FROM entries WHERE id IN (' + ids.map(Number).join(',') + ')').all()
+        : { results: [] };
+      const byId = new Map(rows.map(r => [r.id, r]));
+      const parts = [];
+      for (const id of ids) { const r = byId.get(id); if (r) parts.push(rowJson(r)); }
+      const h = JSON.stringify(head);
+      return new Response(h.slice(0, -1) + ',"entries":[' + parts.join(',') + '],"total":' + parts.length + '}',
+        { headers: { 'Content-Type': 'application/json' } });
+    }
     const enc = new TextEncoder();
     let sent = 0, written = 0, opened = false;
     const stream = new ReadableStream({
@@ -1919,12 +1964,7 @@ async function handleApi(request, env, url) {
           const r = byId.get(id);
           sent++;
           if (!r) continue;   // deleted since the id list was read
-          out += (written++ ? ',' : '') + JSON.stringify({
-            ...entryDict(r, crmUrl),
-            partner: partners.has(r.handle_norm),
-            // The other platforms this email is a lead on — the "Also on" column.
-            also_on: (cross.get(r.email_norm) || []).filter(x => x !== (r.platform || IG)),
-          });
+          out += (written++ ? ',' : '') + rowJson(r);
         }
         if (sent >= ids.length) {
           controller.enqueue(enc.encode(out + '],"total":' + written + '}'));
@@ -3836,12 +3876,14 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/api/')) {
+      let res;
       try {
-        return await handleApi(request, env, url);
+        res = await handleApi(request, env, url);
       } catch (e) {
         const status = e instanceof ApiError ? e.status : 500;
-        return json({ detail: e.message }, status);
+        res = json({ detail: e.message }, status);
       }
+      return chooseEncoding(request, res);
     }
     // Non-API paths are served by the static assets binding (the SPA).
     return new Response('Not found', { status: 404 });

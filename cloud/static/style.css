@@ -945,3 +945,12 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
 /* Campaign names are long. */
 #campaign-filter .msel-pop { width: 380px; }
 #campaign-filter .msel-row span { overflow-wrap: anywhere; }
+
+/* Grid request in flight (setGridBusy): dim the rows and show a pill, so a
+   click on a slow connection visibly registers. */
+#list.busy table.grid tbody { opacity: .45; transition: opacity .15s; }
+#grid-busy {
+  position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 50;
+  background: var(--accent); color: #fff; font-size: 12.5px; font-weight: 600;
+  padding: 6px 14px; border-radius: 999px; box-shadow: var(--shadow-lg); pointer-events: none;
+}
